@@ -1,0 +1,251 @@
+// Minimal working compass for Linux I2C using HMC5883L or QMC5883L
+// Build: gcc compass.c -o compass -lm
+// Run:   ./compass [i2c_bus_number]   (default bus is 1 -> /dev/i2c-1)
+
+#define _GNU_SOURCE
+#include <errno.h>
+#include <fcntl.h>
+#include <linux/i2c-dev.h>
+#include <math.h>
+#include <signal.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/ioctl.h>
+#include <time.h>
+#include <unistd.h>
+
+#define ADDR_HMC 0x1E
+#define ADDR_QMC 0x0D
+
+static volatile int keep_running = 1;
+static void handle_sigint(int sig) { (void)sig; keep_running = 0; }
+
+// Simple sleep helper (milliseconds)
+static void msleep(int ms) {
+    struct timespec ts = { ms / 1000, (ms % 1000) * 1000000L };
+    nanosleep(&ts, NULL);
+}
+
+// Open I2C device like /dev/i2c-1
+static int i2c_open(int bus) {
+    char path[32];
+    snprintf(path, sizeof(path), "/dev/i2c-%d", bus);
+    int fd = open(path, O_RDWR);
+    if (fd < 0) {
+        perror("open I2C");
+        fprintf(stderr, "Hint: ensure I2C is enabled and you have permissions for %s\n", path);
+    }
+    return fd;
+}
+
+static int i2c_set_addr(int fd, int addr) {
+    if (ioctl(fd, I2C_SLAVE, addr) < 0) {
+        perror("ioctl I2C_SLAVE");
+        return -1;
+    }
+    return 0;
+}
+
+static int i2c_write_reg(int fd, uint8_t reg, uint8_t val) {
+    uint8_t buf[2] = { reg, val };
+    if (write(fd, buf, 2) != 2) return -1;
+    return 0;
+}
+
+static int i2c_read_regs(int fd, uint8_t reg, uint8_t *buf, size_t len) {
+    if (write(fd, &reg, 1) != 1) return -1;
+    if (read(fd, buf, len) != (ssize_t)len) return -1;
+    return 0;
+}
+
+typedef enum { CHIP_NONE=0, CHIP_HMC5883L=1, CHIP_QMC5883L=2 } chip_t;
+
+typedef struct {
+    chip_t chip;
+    int fd;
+    int addr;
+    int bus;
+} sensor_t;
+
+// Try to detect HMC5883L
+static int detect_hmc(sensor_t *s) {
+    if (i2c_set_addr(s->fd, ADDR_HMC) < 0) return 0;
+    // HMC5883L has ID registers 0x0A..0x0C: should read 'H','4','3' typically.
+    uint8_t id[3] = {0};
+    if (i2c_read_regs(s->fd, 0x0A, id, 3) < 0) return 0;
+    if (id[0] == 'H') { // many clones still show 'H'
+        // Configure: 8x avg, 15 Hz, normal; gain=1.3G; continuous
+        if (i2c_write_reg(s->fd, 0x00, 0x70) < 0) return 0; // CRA
+        if (i2c_write_reg(s->fd, 0x01, 0x20) < 0) return 0; // CRB gain=1.3G
+        if (i2c_write_reg(s->fd, 0x02, 0x00) < 0) return 0; // mode continuous
+        s->chip = CHIP_HMC5883L;
+        s->addr = ADDR_HMC;
+        return 1;
+    }
+    return 0;
+}
+
+// Try to detect QMC5883L
+static int detect_qmc(sensor_t *s) {
+    if (i2c_set_addr(s->fd, ADDR_QMC) < 0) return 0;
+    // Many QMCs return 0xFF for undefined ID; we just try to configure and then read a sample.
+    // Reset and configure
+    i2c_write_reg(s->fd, 0x0B, 0x01); // Soft reset
+    msleep(10);
+    // Control: OSR=512 (10), RNG=8G (01), ODR=50Hz (101), MODE=Continuous (01)
+    //  OSR<<6 | RNG<<4 | ODR<<2 | MODE
+    uint8_t ctrl = (2<<6) | (1<<4) | (2<<2) | 0x01;
+    if (i2c_write_reg(s->fd, 0x09, ctrl) < 0) return 0;
+    // Set period register for overflow handling
+    i2c_write_reg(s->fd, 0x0A, 0x01);
+    // Try to read 6 data bytes
+    uint8_t buf[6];
+    if (i2c_read_regs(s->fd, 0x00, buf, 6) < 0) return 0;
+    s->chip = CHIP_QMC5883L;
+    s->addr = ADDR_QMC;
+    return 1;
+}
+
+// Read raw x,y,z into provided ints; returns 0 on success
+static int read_raw(sensor_t *s, int *x, int *y, int *z) {
+    if (i2c_set_addr(s->fd, s->addr) < 0) return -1;
+    uint8_t d[6];
+    if (s->chip == CHIP_HMC5883L) {
+        if (i2c_read_regs(s->fd, 0x03, d, 6) < 0) return -1;
+        // HMC order: X MSB, X LSB, Z MSB, Z LSB, Y MSB, Y LSB
+        int16_t rx = (int16_t)((d[0] << 8) | d[1]);
+        int16_t rz = (int16_t)((d[2] << 8) | d[3]);
+        int16_t ry = (int16_t)((d[4] << 8) | d[5]);
+        *x = rx; *y = ry; *z = rz;
+        return 0;
+    } else if (s->chip == CHIP_QMC5883L) {
+        if (i2c_read_regs(s->fd, 0x00, d, 6) < 0) return -1;
+        // QMC order: X LSB, X MSB, Y LSB, Y MSB, Z LSB, Z MSB (little endian)
+        int16_t rx = (int16_t)((d[1] << 8) | d[0]);
+        int16_t ry = (int16_t)((d[3] << 8) | d[2]);
+        int16_t rz = (int16_t)((d[5] << 8) | d[4]);
+        *x = rx; *y = ry; *z = rz;
+        return 0;
+    }
+    return -1;
+}
+
+static const char* bearing16(double deg) {
+    // 16-wind compass labels
+    static const char *labels[] = {
+        "N","NNE","NE","ENE","E","ESE","SE","SSE",
+        "S","SSW","SW","WSW","W","WNW","NW","NNW"
+    };
+    if (deg < 0) deg += 360.0;
+    int idx = (int)floor((deg + 11.25) / 22.5) & 15;
+    return labels[idx];
+}
+
+// Simple, running min/max for crude hard-iron offset
+typedef struct {
+    int minx, maxx, miny, maxy, minz, maxz;
+    int initialized;
+} calib_t;
+
+static void calib_init(calib_t *c) {
+    c->initialized = 0;
+}
+
+static void calib_update(calib_t *c, int x, int y, int z) {
+    if (!c->initialized) {
+        c->minx = c->maxx = x;
+        c->miny = c->maxy = y;
+        c->minz = c->maxz = z;
+        c->initialized = 1;
+        return;
+    }
+    if (x < c->minx) c->minx = x;
+    if (x > c->maxx) c->maxx = x;
+    if (y < c->miny) c->miny = y;
+    if (y > c->maxy) c->maxy = y;
+    if (z < c->minz) c->minz = z;
+    if (z > c->maxz) c->maxz = z;
+}
+
+static void apply_offsets(const calib_t *c, double *x, double *y, double *z) {
+    if (!c->initialized) return;
+    double offx = (c->maxx + c->minx) / 2.0;
+    double offy = (c->maxy + c->miny) / 2.0;
+    double offz = (c->maxz + c->minz) / 2.0;
+    *x -= offx;
+    *y -= offy;
+    *z -= offz;
+}
+
+static void usage(const char *argv0) {
+    fprintf(stderr, "Usage: %s [i2c_bus_number]\n", argv0);
+    fprintf(stderr, "Example: %s 1   -> uses /dev/i2c-1\n", argv0);
+}
+
+int main(int argc, char **argv) {
+    int bus = 1;
+    if (argc >= 2) {
+        bus = atoi(argv[1]);
+        if (bus < 0 || bus > 9) {
+            usage(argv[0]);
+            return 1;
+        }
+    }
+
+    signal(SIGINT, handle_sigint);
+
+    int fd = i2c_open(bus);
+    if (fd < 0) return 1;
+
+    sensor_t s = { .chip = CHIP_NONE, .fd = fd, .addr = 0, .bus = bus };
+
+    // Detect sensor
+    if (!detect_hmc(&s)) {
+        if (!detect_qmc(&s)) {
+            fprintf(stderr, "No supported magnetometer found on /dev/i2c-%d (tried 0x1E, 0x0D)\n", bus);
+            close(fd);
+            return 2;
+        }
+    }
+
+    printf("Detected %s at 0x%02X on /dev/i2c-%d\n",
+           (s.chip == CHIP_HMC5883L) ? "HMC5883L" : "QMC5883L",
+           s.addr, bus);
+    printf("Rotate the sensor slowly in all directions for 20–30 seconds to calibrate.\n");
+    printf("Press Ctrl+C to quit.\n\n");
+
+    calib_t calib;
+    calib_init(&calib);
+
+    // Main loop
+    while (keep_running) {
+        int rx, ry, rz;
+        if (read_raw(&s, &rx, &ry, &rz) == 0) {
+            calib_update(&calib, rx, ry, rz);
+
+            // Convert to doubles and apply offsets (basic hard-iron)
+            double x = (double)rx, y = (double)ry, z = (double)rz;
+            apply_offsets(&calib, &x, &y, &z);
+
+            // Heading (no tilt compensation): atan2(Y, X)
+            double heading = atan2(y, x) * (180.0 / M_PI);
+            if (heading < 0) heading += 360.0;
+
+            // Print a clean single-line readout
+            printf("\rHeading: %7.2f°  (%-3s)   X:%7.1f  Y:%7.1f  Z:%7.1f   ",
+                   heading, bearing16(heading), x, y, z);
+            fflush(stdout);
+        } else {
+            fprintf(stderr, "\nRead error\n");
+            break;
+        }
+
+        msleep(100); // ~10 Hz display
+    }
+
+    printf("\nExiting.\n");
+    close(fd);
+    return 0;
+}
